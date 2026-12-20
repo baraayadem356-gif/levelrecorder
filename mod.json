@@ -1,0 +1,35 @@
+{
+	"geode": "5.11.2",
+	"gd": {
+		"win": "2.208",
+		"android": "2.208",
+		"mac": "2.208",
+		"ios": "2.208"
+	},
+	"id": "yourname.level-recorder",
+	"name": "Level Recorder",
+	"version": "v1.0.0",
+	"developer": "YourName",
+	"description": "Automatically records silent gameplay when you open a level and saves it to the mod data folder when you exit.",
+	"settings": {
+		"enabled": {
+			"type": "bool",
+			"name": "Enable Level Recorder",
+			"description": "Turn automatic silent level recording on or off.",
+			"default": true
+		},
+		"record-fps": {
+			"type": "int",
+			"name": "Target FPS",
+			"description": "Frame rate for saved silent recordings.",
+			"default": 60,
+			"min": 15,
+			"max": 120
+		}
+	},
+	"resources": {
+		"sprites": [
+			"logo.png"
+		]
+	}
+}
