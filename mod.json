@@ -6,10 +6,10 @@
 		"mac": "2.208",
 		"ios": "2.208"
 	},
-	"id": "yourname.level-recorder",
+	"id": "Xpro2027.level-recorder",
 	"name": "Level Recorder",
 	"version": "v1.0.0",
-	"developer": "YourName",
+	"developer": "Xpro2027",
 	"description": "Automatically records silent gameplay when you open a level and saves it to the mod data folder when you exit.",
 	"settings": {
 		"enabled": {
