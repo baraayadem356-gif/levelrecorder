@@ -36,7 +36,8 @@
 			"type": "keybind",
 			"name": "Stop Recording Keybind",
 			"description": "Press this key during gameplay to stop recording immediately.",
-			"default": "S"
+			"default": ["S"],
+			"category": "gameplay"
 		}
 	}
 }
