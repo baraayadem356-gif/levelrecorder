@@ -532,12 +532,3 @@ class $modify(RecorderUILayer, UILayer) {
 		}
 	}
 }
-```[cite: 14]
-
----
-
-**Summary:** Provided the full `src/main.cpp` with the 3-argument `UILayer::handleKeypress` override and a self-contained ASCII case-insensitive helper, paired with the `mod.json` manifest[cite: 14, 17].
-
-**Special Tips:**
-* If Geode v5.11.2's manifest validator still flags `"type": "keybind"` in `mod.json`, switch `"stop-keybind"` to `"type": "string"` with `"default": "S"` so the C++ `getSettingValue<std::string>` call compiles and loads without schema changes[cite: 14, 17].
-* Keep `ffmpeg.exe` in your Windows `PATH` before testing a stop/quit so the background thread can mux the `.raw` and `.pcm` streams into `.mp4`[cite: 17].
