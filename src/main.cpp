@@ -1,6 +1,5 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
-#include <Geode/modify/CCScheduler.hpp>
 #include <fmod.hpp>
 #include <filesystem>
 #include <fstream>
@@ -10,27 +9,32 @@
 #include <sstream>
 #include <vector>
 #include <mutex>
+#include <atomic>
+#include <cstring>
+#include <algorithm>
 
 using namespace geode::prelude;
 
 class LevelRecorderManager {
 public:
-    bool m_isRecording = false;
+    std::atomic<bool> m_isRecording{false};
     std::filesystem::path m_currentVideoFile;
     std::filesystem::path m_currentAudioFile;
-    
+
     std::ofstream m_videoStream;
     std::ofstream m_audioStream;
-    
+
     float m_accumulator = 0.0f;
     int m_width = 0;
     int m_height = 0;
     std::vector<uint8_t> m_frameBuffer;
 
-    // Audio capture state
+    // Audio & video capture state
+    FMOD::ChannelGroup* m_masterGroup = nullptr;
     FMOD::DSP* m_audioDsp = nullptr;
     std::mutex m_audioMutex;
-    std::vector<float> m_audioBuffer;
+    std::mutex m_videoMutex;
+    std::mutex m_lifecycleMutex;
     int m_sampleRate = 44100;
 
     static LevelRecorderManager& get() {
@@ -52,37 +56,56 @@ public:
         return oss.str();
     }
 
-    // FMOD DSP callback to intercept game audio
     static FMOD_RESULT F_CALLBACK audioCaptureCallback(
-        FMOD_DSP_STATE* dsp_state, 
-        float* inbuffer, 
-        float* outbuffer, 
-        unsigned int length, 
-        int inchannels, 
+        FMOD_DSP_STATE* dsp_state,
+        float* inbuffer,
+        float* outbuffer,
+        unsigned int length,
+        int inchannels,
         int* outchannels
     ) {
-        // Copy audio directly to our capture stream
+        (void)dsp_state;
+        if (!inbuffer || !outbuffer || length == 0 || inchannels <= 0) {
+            return FMOD_OK;
+        }
+
+        int channelsToCopy = inchannels;
+        if (outchannels && *outchannels > 0) {
+            channelsToCopy = std::min(inchannels, *outchannels);
+        }
+
         auto& self = LevelRecorderManager::get();
-        if (self.m_isRecording) {
+        if (self.m_isRecording.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(self.m_audioMutex);
-            if (self.m_audioStream.is_open()) {
-                // Write raw PCM float data (stereo)
-                self.m_audioStream.write(reinterpret_cast<const char*>(inbuffer), length * inchannels * sizeof(float));
+            if (self.m_isRecording.load(std::memory_order_relaxed) && self.m_audioStream.is_open()) {
+                self.m_audioStream.write(
+                    reinterpret_cast<const char*>(inbuffer),
+                    static_cast<std::streamsize>(length) * inchannels * static_cast<std::streamsize>(sizeof(float))
+                );
             }
         }
 
-        // Pass audio through so the player can still hear the game
-        for (unsigned int i = 0; i < length * inchannels; ++i) {
-            outbuffer[i] = inbuffer[i];
-        }
+        std::memcpy(
+            outbuffer,
+            inbuffer,
+            static_cast<size_t>(length) * static_cast<size_t>(channelsToCopy) * sizeof(float)
+        );
         return FMOD_OK;
     }
 
     void startRecording(GJGameLevel* level) {
-        if (!Mod::get()->getSettingValue<bool>("enabled")) return;
-        if (m_isRecording) stopRecording();
+        std::lock_guard<std::mutex> lifeLock(m_lifecycleMutex);
 
-        auto saveDir = Mod::get()->getSaveDir() / "recordings";
+        auto* mod = Mod::get();
+        if (!mod || !mod->getSettingValue<bool>("enabled")) {
+            return;
+        }
+
+        if (m_isRecording.load(std::memory_order_acquire)) {
+            stopRecordingLocked();
+        }
+
+        auto saveDir = mod->getSaveDir() / "recordings";
         std::error_code ec;
         std::filesystem::create_directories(saveDir, ec);
 
@@ -92,86 +115,156 @@ public:
         m_currentVideoFile = saveDir / fmt::format("level_{}_{}_video.raw", levelId, timestamp);
         m_currentAudioFile = saveDir / fmt::format("level_{}_{}_audio.pcm", levelId, timestamp);
 
-        // Setup video output
-        auto glView = CCEGLView::get();
+        auto* glView = CCEGLView::get();
+        if (!glView) {
+            log::warn("CCEGLView unavailable; skipping recording.");
+            return;
+        }
+
         auto frameSize = glView->getFrameSize();
-        m_width = static_cast<int>(frameSize.width);
-        m_height = static_cast<int>(frameSize.height);
-        m_frameBuffer.resize(m_width * m_height * 3);
+        int width = static_cast<int>(frameSize.width);
+        int height = static_cast<int>(frameSize.height);
+        if (width <= 0 || height <= 0) {
+            log::warn("Invalid frame size ({}x{}); skipping recording.", width, height);
+            return;
+        }
 
-        m_videoStream.open(m_currentVideoFile, std::ios::binary);
-        m_audioStream.open(m_currentAudioFile, std::ios::binary);
-
-        if (!m_videoStream.is_open() || !m_audioStream.is_open()) {
+        std::ofstream newVideo(m_currentVideoFile, std::ios::binary);
+        std::ofstream newAudio(m_currentAudioFile, std::ios::binary);
+        if (!newVideo.is_open() || !newAudio.is_open()) {
             log::error("Failed to open recording streams!");
             return;
         }
 
-        // Write video header
-        int fps = static_cast<int>(Mod::get()->getSettingValue<int64_t>("record-fps"));
-        m_videoStream.write(reinterpret_cast<const char*>(&m_width), sizeof(m_width));
-        m_videoStream.write(reinterpret_cast<const char*>(&m_height), sizeof(m_height));
-        m_videoStream.write(reinterpret_cast<const char*>(&fps), sizeof(fps));
+        int fps = static_cast<int>(mod->getSettingValue<int64_t>("record-fps"));
+        fps = std::clamp(fps, 15, 120);
+        newVideo.write(reinterpret_cast<const char*>(&width), sizeof(width));
+        newVideo.write(reinterpret_cast<const char*>(&height), sizeof(height));
+        newVideo.write(reinterpret_cast<const char*>(&fps), sizeof(fps));
 
-        // Hook FMOD Audio Engine
-        auto fmodSystem = FMODAudioEngine::sharedEngine()->m_system;
+        {
+            std::lock_guard<std::mutex> videoLock(m_videoMutex);
+            m_width = width;
+            m_height = height;
+            m_frameBuffer.resize(static_cast<size_t>(m_width) * static_cast<size_t>(m_height) * 3);
+            m_videoStream = std::move(newVideo);
+        }
+
+        {
+            std::lock_guard<std::mutex> audioLock(m_audioMutex);
+            m_audioStream = std::move(newAudio);
+        }
+
+        auto* audioEngine = FMODAudioEngine::sharedEngine();
+        auto* fmodSystem = audioEngine ? audioEngine->m_system : nullptr;
         if (fmodSystem) {
             fmodSystem->getSoftwareFormat(&m_sampleRate, nullptr, nullptr);
-            
-            FMOD_DSP_DESCRIPTION dspDesc = {};
-            strcpy(dspDesc.name, "LevelRecorderAudioCapture");
+
+            FMOD_DSP_DESCRIPTION dspDesc{};
+            std::strncpy(dspDesc.name, "LevelRecorderAudioCapture", sizeof(dspDesc.name) - 1);
             dspDesc.version = 0x00010000;
             dspDesc.numinputbuffers = 1;
             dspDesc.numoutputbuffers = 1;
             dspDesc.read = audioCaptureCallback;
 
-            if (fmodSystem->createDSP(&dspDesc, &m_audioDsp) == FMOD_OK) {
-                FMOD::ChannelGroup* masterGroup = nullptr;
-                fmodSystem->getMasterChannelGroup(&masterGroup);
-                if (masterGroup) {
-                    masterGroup->addDSP(FMOD_CHANNELCONTROL_DSP_TAIL, m_audioDsp);
+            FMOD::DSP* createdDsp = nullptr;
+            FMOD::ChannelGroup* masterGroup = nullptr;
+            if (fmodSystem->createDSP(&dspDesc, &createdDsp) == FMOD_OK && createdDsp) {
+                if (fmodSystem->getMasterChannelGroup(&masterGroup) == FMOD_OK && masterGroup) {
+                    if (masterGroup->addDSP(FMOD_CHANNELCONTROL_DSP_TAIL, createdDsp) == FMOD_OK) {
+                        std::lock_guard<std::mutex> audioLock(m_audioMutex);
+                        m_masterGroup = masterGroup;
+                        m_audioDsp = createdDsp;
+                    } else {
+                        createdDsp->release();
+                    }
+                } else {
+                    createdDsp->release();
                 }
             }
         }
 
         m_accumulator = 0.0f;
-        m_isRecording = true;
-        log::info("Started video & audio recording: {}", m_currentVideoFile.string());
+        m_isRecording.store(true, std::memory_order_release);
+        log::info("Started recording: {}", m_currentVideoFile.string());
     }
 
     void captureFrame(float dt) {
-        if (!m_isRecording || !m_videoStream.is_open()) return;
+        if (!m_isRecording.load(std::memory_order_acquire)) {
+            return;
+        }
 
-        int fps = static_cast<int>(Mod::get()->getSettingValue<int64_t>("record-fps"));
-        float targetDt = 1.0f / static_cast<float>(std::max(1, fps));
+        auto* mod = Mod::get();
+        int fps = mod ? static_cast<int>(mod->getSettingValue<int64_t>("record-fps")) : 60;
+        fps = std::clamp(fps, 15, 120);
+
+        float targetDt = 1.0f / static_cast<float>(fps);
         m_accumulator += dt;
-
-        if (m_accumulator < targetDt) return;
+        if (m_accumulator < targetDt) {
+            return;
+        }
         m_accumulator -= targetDt;
 
-        // Read RGB pixels from OpenGL
+        std::lock_guard<std::mutex> videoLock(m_videoMutex);
+        if (!m_isRecording.load(std::memory_order_acquire) || !m_videoStream.is_open()) {
+            return;
+        }
+        if (m_width <= 0 || m_height <= 0 || m_frameBuffer.empty()) {
+            return;
+        }
+
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
         glReadPixels(0, 0, m_width, m_height, GL_RGB, GL_UNSIGNED_BYTE, m_frameBuffer.data());
 
-        m_videoStream.write(reinterpret_cast<const char*>(m_frameBuffer.data()), m_frameBuffer.size());
+        m_videoStream.write(
+            reinterpret_cast<const char*>(m_frameBuffer.data()),
+            static_cast<std::streamsize>(m_frameBuffer.size())
+        );
     }
 
     void stopRecording() {
-        if (!m_isRecording) return;
+        std::lock_guard<std::mutex> lifeLock(m_lifecycleMutex);
+        stopRecordingLocked();
+    }
 
-        m_isRecording = false;
+private:
+    void stopRecordingLocked() {
+        if (!m_isRecording.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
 
-        // Unhook FMOD DSP
-        if (m_audioDsp) {
-            m_audioDsp->release();
+        FMOD::ChannelGroup* masterGroup = nullptr;
+        FMOD::DSP* audioDsp = nullptr;
+        {
+            std::lock_guard<std::mutex> audioLock(m_audioMutex);
+            masterGroup = m_masterGroup;
+            audioDsp = m_audioDsp;
+            m_masterGroup = nullptr;
             m_audioDsp = nullptr;
         }
 
-        std::lock_guard<std::mutex> lock(m_audioMutex);
-        if (m_videoStream.is_open()) m_videoStream.close();
-        if (m_audioStream.is_open()) m_audioStream.close();
+        auto* audioEngine = FMODAudioEngine::sharedEngine();
+        auto* fmodSystem = audioEngine ? audioEngine->m_system : nullptr;
+        if (fmodSystem && masterGroup && audioDsp) {
+            masterGroup->removeDSP(audioDsp);
+        }
+        if (fmodSystem && audioDsp) {
+            audioDsp->release();
+        }
 
-        m_frameBuffer.clear();
+        {
+            std::lock_guard<std::mutex> audioLock(m_audioMutex);
+            if (m_audioStream.is_open()) m_audioStream.close();
+        }
+
+        {
+            std::lock_guard<std::mutex> videoLock(m_videoMutex);
+            if (m_videoStream.is_open()) m_videoStream.close();
+            m_frameBuffer.clear();
+            m_width = 0;
+            m_height = 0;
+        }
+
         log::info("Finished recording. Video: {} | Audio: {}", m_currentVideoFile.string(), m_currentAudioFile.string());
     }
 };
