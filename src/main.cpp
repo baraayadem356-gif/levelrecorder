@@ -1,5 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/UILayer.hpp>
+#include <Geode/utils/file.hpp>
 #include <fmod.hpp>
 #include <filesystem>
 #include <fstream>
@@ -10,23 +12,36 @@
 #include <vector>
 #include <mutex>
 #include <atomic>
+#include <thread>
 #include <cstring>
 #include <algorithm>
+#include <cstdlib>
 
 using namespace geode::prelude;
+
+static std::string formatDuration(float seconds) {
+    int total = std::max(0, static_cast<int>(seconds));
+    int mins = total / 60;
+    int secs = total % 60;
+    return fmt::format("{:02}:{:02}", mins, secs);
+}
 
 class LevelRecorderManager {
 public:
     std::atomic<bool> m_isRecording{false};
+    std::atomic<bool> m_isConverting{false};
     std::filesystem::path m_currentVideoFile;
     std::filesystem::path m_currentAudioFile;
+    std::filesystem::path m_currentMp4File;
 
     std::ofstream m_videoStream;
     std::ofstream m_audioStream;
 
     float m_accumulator = 0.0f;
+    float m_elapsedTime = 0.0f;
     int m_width = 0;
     int m_height = 0;
+    int m_fps = 60;
     std::vector<uint8_t> m_frameBuffer;
 
     // Audio & video capture state
@@ -40,6 +55,11 @@ public:
     static LevelRecorderManager& get() {
         static LevelRecorderManager instance;
         return instance;
+    }
+
+    std::filesystem::path getRecordingsDir() const {
+        auto* mod = Mod::get();
+        return mod ? (mod->getSaveDir() / "recordings") : std::filesystem::path("recordings");
     }
 
     std::string getTimestamp() {
@@ -102,10 +122,10 @@ public:
         }
 
         if (m_isRecording.load(std::memory_order_acquire)) {
-            stopRecordingLocked();
+            stopRecordingLocked(false);
         }
 
-        auto saveDir = mod->getSaveDir() / "recordings";
+        auto saveDir = getRecordingsDir();
         std::error_code ec;
         std::filesystem::create_directories(saveDir, ec);
 
@@ -114,6 +134,7 @@ public:
 
         m_currentVideoFile = saveDir / fmt::format("level_{}_{}_video.raw", levelId, timestamp);
         m_currentAudioFile = saveDir / fmt::format("level_{}_{}_audio.pcm", levelId, timestamp);
+        m_currentMp4File = saveDir / fmt::format("level_{}_{}.mp4", levelId, timestamp);
 
         auto* glView = CCEGLView::get();
         if (!glView) {
@@ -129,6 +150,10 @@ public:
             return;
         }
 
+        // Ensure even dimensions for libx264 yuv420p compatibility
+        width &= ~1;
+        height &= ~1;
+
         std::ofstream newVideo(m_currentVideoFile, std::ios::binary);
         std::ofstream newAudio(m_currentAudioFile, std::ios::binary);
         if (!newVideo.is_open() || !newAudio.is_open()) {
@@ -138,9 +163,7 @@ public:
 
         int fps = static_cast<int>(mod->getSettingValue<int64_t>("record-fps"));
         fps = std::clamp(fps, 15, 120);
-        newVideo.write(reinterpret_cast<const char*>(&width), sizeof(width));
-        newVideo.write(reinterpret_cast<const char*>(&height), sizeof(height));
-        newVideo.write(reinterpret_cast<const char*>(&fps), sizeof(fps));
+        m_fps = fps;
 
         {
             std::lock_guard<std::mutex> videoLock(m_videoMutex);
@@ -185,8 +208,9 @@ public:
         }
 
         m_accumulator = 0.0f;
+        m_elapsedTime = 0.0f;
         m_isRecording.store(true, std::memory_order_release);
-        log::info("Started recording: {}", m_currentVideoFile.string());
+        log::info("Started recording: {}", m_currentMp4File.string());
     }
 
     void captureFrame(float dt) {
@@ -194,11 +218,9 @@ public:
             return;
         }
 
-        auto* mod = Mod::get();
-        int fps = mod ? static_cast<int>(mod->getSettingValue<int64_t>("record-fps")) : 60;
-        fps = std::clamp(fps, 15, 120);
+        m_elapsedTime += dt;
 
-        float targetDt = 1.0f / static_cast<float>(fps);
+        float targetDt = 1.0f / static_cast<float>(std::max(1, m_fps));
         m_accumulator += dt;
         if (m_accumulator < targetDt) {
             return;
@@ -222,13 +244,34 @@ public:
         );
     }
 
-    void stopRecording() {
+    void stopRecording(bool showPopup = true) {
         std::lock_guard<std::mutex> lifeLock(m_lifecycleMutex);
-        stopRecordingLocked();
+        stopRecordingLocked(showPopup);
     }
 
 private:
-    void stopRecordingLocked() {
+    void showSavedPopup(bool mp4Ok, std::filesystem::path outputPath, std::filesystem::path folderPath) {
+        Loader::get()->queueInMainThread([mp4Ok, outputPath, folderPath]() {
+            std::string title = mp4Ok ? "Recording Saved (MP4)" : "Recording Saved (Raw)";
+            std::string body = mp4Ok
+                ? fmt::format("Saved to:\n<cg>{}</c>", outputPath.filename().string())
+                : "FFmpeg was not found in PATH or failed.\nRaw video/audio files were kept in the save folder.";
+
+            geode::createQuickPopup(
+                title.c_str(),
+                body,
+                "Close",
+                "Open Save Folder",
+                [folderPath](auto*, bool btn2) {
+                    if (btn2) {
+                        geode::utils::file::openFolder(folderPath);
+                    }
+                }
+            );
+        });
+    }
+
+    void stopRecordingLocked(bool showPopup) {
         if (!m_isRecording.exchange(false, std::memory_order_acq_rel)) {
             return;
         }
@@ -252,6 +295,11 @@ private:
             audioDsp->release();
         }
 
+        int width = 0;
+        int height = 0;
+        int fps = m_fps;
+        int sampleRate = m_sampleRate > 0 ? m_sampleRate : 44100;
+
         {
             std::lock_guard<std::mutex> audioLock(m_audioMutex);
             if (m_audioStream.is_open()) m_audioStream.close();
@@ -260,31 +308,169 @@ private:
         {
             std::lock_guard<std::mutex> videoLock(m_videoMutex);
             if (m_videoStream.is_open()) m_videoStream.close();
+            width = m_width;
+            height = m_height;
             m_frameBuffer.clear();
             m_width = 0;
             m_height = 0;
         }
 
-        log::info("Finished recording. Video: {} | Audio: {}", m_currentVideoFile.string(), m_currentAudioFile.string());
+        auto videoFile = m_currentVideoFile;
+        auto audioFile = m_currentAudioFile;
+        auto mp4File = m_currentMp4File;
+        auto saveDir = getRecordingsDir();
+
+        log::info("Finished capturing. Converting to MP4: {}", mp4File.string());
+
+        if (!showPopup) return;
+
+        m_isConverting.store(true, std::memory_order_release);
+        std::thread([this, videoFile, audioFile, mp4File, saveDir, width, height, fps, sampleRate]() {
+            bool mp4Ok = false;
+
+            if (width > 0 && height > 0) {
+                std::string cmd = fmt::format(
+                    "ffmpeg -y -f rawvideo -pixel_format rgb24 -video_size {}x{} -framerate {} -i \"{}\" "
+                    "-f f32le -ar {} -ac 2 -i \"{}\" "
+                    "-vf \"vflip\" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \"{}\"",
+                    width, height, fps, videoFile.string(),
+                    sampleRate, audioFile.string(),
+                    mp4File.string()
+                );
+
+                int result = std::system(cmd.c_str());
+                if (result == 0 && std::filesystem::exists(mp4File)) {
+                    mp4Ok = true;
+                    std::error_code ec;
+                    std::filesystem::remove(videoFile, ec);
+                    std::filesystem::remove(audioFile, ec);
+                } else {
+                    log::warn("FFmpeg failed (exit code {}). Keeping raw files.", result);
+                }
+            }
+
+            m_isConverting.store(false, std::memory_order_release);
+            showSavedPopup(mp4Ok, mp4File, saveDir);
+        }).detach();
     }
 };
 
 class $modify(RecorderPlayLayer, PlayLayer) {
+    struct Fields {
+        CCNode* m_recBar = nullptr;
+        CCLabelBMFont* m_timeLabel = nullptr;
+    };
+
+    void setupRecordingBar() {
+        auto* mod = Mod::get();
+        if (!mod || !mod->getSettingValue<bool>("show-recording-bar")) {
+            return;
+        }
+        if (!LevelRecorderManager::get().m_isRecording.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        auto winSize = CCDirector::sharedDirector()->getWinSize();
+
+        auto* bar = CCNode::create();
+        bar->setID("level-recorder-bar"_spr);
+        bar->setContentSize({ 180.f, 28.f });
+        bar->setPosition({ winSize.width / 2.f, winSize.height - 20.f });
+        bar->setZOrder(999);
+
+        auto* bg = CCScale9Sprite::create("square02b_001.png");
+        bg->setContentSize(bar->getContentSize());
+        bg->setColor({ 0, 0, 0 });
+        bg->setOpacity(170);
+        bg->setPosition(bar->getContentSize() / 2.f);
+        bar->addChild(bg);
+
+        auto* timeLabel = CCLabelBMFont::create("REC 00:00", "bigFont.fnt");
+        timeLabel->setScale(0.42f);
+        timeLabel->setPosition({ 62.f, 14.f });
+        timeLabel->setColor({ 255, 90, 90 });
+        bar->addChild(timeLabel);
+
+        auto* stopSpr = ButtonSprite::create("Stop", "bigFont.fnt", "GJ_button_06.png", 0.65f);
+        stopSpr->setScale(0.55f);
+        auto* stopBtn = CCMenuItemSpriteExtra::create(
+            stopSpr,
+            this,
+            menu_selector(RecorderPlayLayer::onStopRecordingBtn)
+        );
+
+        auto* menu = CCMenu::create();
+        menu->setPosition({ 145.f, 14.f });
+        menu->addChild(stopBtn);
+        bar->addChild(menu);
+
+        this->addChild(bar);
+        m_fields->m_recBar = bar;
+        m_fields->m_timeLabel = timeLabel;
+    }
+
+    void updateRecordingBar() {
+        auto* mod = Mod::get();
+        bool shouldShow = mod && mod->getSettingValue<bool>("show-recording-bar")
+            && LevelRecorderManager::get().m_isRecording.load(std::memory_order_acquire);
+
+        if (m_fields->m_recBar) {
+            m_fields->m_recBar->setVisible(shouldShow);
+        }
+        if (shouldShow && m_fields->m_timeLabel) {
+            auto text = fmt::format("REC {}", formatDuration(LevelRecorderManager::get().m_elapsedTime));
+            m_fields->m_timeLabel->setString(text.c_str());
+        }
+    }
+
+    void onStopRecordingBtn(CCObject*) {
+        LevelRecorderManager::get().stopRecording(true);
+        if (m_fields->m_recBar) {
+            m_fields->m_recBar->setVisible(false);
+        }
+    }
+
     bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
         if (!PlayLayer::init(level, useReplay, dontCreateObjects)) {
             return false;
         }
         LevelRecorderManager::get().startRecording(level);
+        this->setupRecordingBar();
         return true;
     }
 
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
         LevelRecorderManager::get().captureFrame(dt);
+        this->updateRecordingBar();
     }
 
     void onQuit() {
-        LevelRecorderManager::get().stopRecording();
+        LevelRecorderManager::get().stopRecording(true);
         PlayLayer::onQuit();
+    }
+};
+
+class $modify(RecorderUILayer, UILayer) {
+    void handleKeypress(cocos2d::enumKeyCodes key, bool down) {
+        UILayer::handleKeypress(key, down);
+
+        if (!down || !LevelRecorderManager::get().m_isRecording.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        auto* mod = Mod::get();
+        if (!mod) return;
+
+        // Geode keybind setting check (default "S")
+        auto keyStr = mod->getSettingValue<std::string>("stop-keybind");
+        if (keyStr.empty()) keyStr = "S";
+
+        auto* dispatcher = CCDirector::sharedDirector()->getKeyboardDispatcher();
+        if (!dispatcher) return;
+        const char* pressedName = dispatcher->keyToString(key);
+        if (pressedName && utils::string::equalsIgnoreCase(pressedName, keyStr)) {
+            LevelRecorderManager::get().stopRecording(true);
+        }
     }
 };
