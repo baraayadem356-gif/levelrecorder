@@ -11,6 +11,10 @@
 	"version": "v1.0.0",
 	"developer": "Xpro2027",
 	"description": "Automatically records gameplay when you open a level and converts it to MP4 in the mod data folder when you exit.",
+	"tags": [
+		"utility",
+		"gameplay",
+	],
 	"settings": {
 		"enabled": {
 			"type": "bool",
