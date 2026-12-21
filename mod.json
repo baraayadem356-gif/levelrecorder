@@ -10,26 +10,33 @@
 	"name": "Level Recorder",
 	"version": "v1.0.0",
 	"developer": "Xpro2027",
-	"description": "Automatically records silent gameplay when you open a level and saves it to the mod data folder when you exit.",
+	"description": "Automatically records gameplay when you open a level and converts it to MP4 in the mod data folder when you exit.",
 	"settings": {
 		"enabled": {
 			"type": "bool",
 			"name": "Enable Level Recorder",
-			"description": "Turn automatic silent level recording on or off.",
+			"description": "Turn automatic level recording on or off.",
 			"default": true
 		},
 		"record-fps": {
 			"type": "int",
 			"name": "Target FPS",
-			"description": "Frame rate for saved silent recordings.",
+			"description": "Frame rate for saved recordings.",
 			"default": 60,
 			"min": 15,
 			"max": 120
+		},
+		"show-recording-bar": {
+			"type": "bool",
+			"name": "Show Recording Bar",
+			"description": "Display a recording bar at the top of the screen with timer and Stop button.",
+			"default": true
+		},
+		"stop-keybind": {
+			"type": "keybind",
+			"name": "Stop Recording Keybind",
+			"description": "Press this key during gameplay to stop recording immediately.",
+			"default": "S"
 		}
-	},
-	"resources": {
-		"sprites": [
-			"icon.png"
-		]
 	}
 }
