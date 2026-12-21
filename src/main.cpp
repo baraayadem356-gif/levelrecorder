@@ -4,13 +4,14 @@
 #include <Geode/utils/file.hpp>
 #include <fmod.hpp>
 #include <filesystem>
-#include <fstream>
 #include <chrono>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
 #include <vector>
+#include <deque>
 #include <mutex>
+#include <condition_variable>
 #include <atomic>
 #include <thread>
 #include <cstring>
@@ -18,16 +19,31 @@
 #include <cstdlib>
 #include <cctype>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfreadwrite.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "ole32.lib")
+#endif
+
 using namespace geode::prelude;
 
-static std::string formatDuration(float seconds) {
+namespace {
+
+std::string formatDuration(float seconds) {
     int total = std::max(0, static_cast<int>(seconds));
-    int mins = total / 60;
-    int secs = total % 60;
-    return fmt::format("{:02}:{:02}", mins, secs);
+    return fmt::format("{:02}:{:02}", total / 60, total % 60);
 }
 
-static bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) {
+bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
         if (std::tolower(static_cast<unsigned char>(a[i])) !=
@@ -38,31 +54,237 @@ static bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) {
     return true;
 }
 
+struct AudioChunk {
+    std::vector<float> samples;
+    int channels = 2;
+};
+
+#ifdef _WIN32
+class MediaFoundationMp4Writer {
+public:
+    bool open(const std::filesystem::path& outPath, int width, int height, int fps, int sampleRate, int channels) {
+        close();
+        if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+            m_coInit = false;
+        } else {
+            m_coInit = true;
+        }
+        if (FAILED(MFStartup(MF_VERSION))) {
+            return false;
+        }
+        m_mfStarted = true;
+
+        IMFAttributes* attrs = nullptr;
+        MFCreateAttributes(&attrs, 1);
+        if (attrs) {
+            attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+        }
+
+        HRESULT hr = MFCreateSinkWriterFromURL(outPath.wstring().c_str(), nullptr, attrs, &m_writer);
+        if (attrs) attrs->Release();
+        if (FAILED(hr) || !m_writer) return false;
+
+        m_width = width;
+        m_height = height;
+        m_fps = fps;
+        m_sampleRate = sampleRate;
+        m_channels = channels;
+        m_frameDuration = 10'000'000LL / std::max(1, fps);
+
+        // Video output (H.264)
+        IMFMediaType* videoOut = nullptr;
+        MFCreateMediaType(&videoOut);
+        videoOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        videoOut->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        videoOut->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(width * height * fps / 12));
+        MFSetAttributeSize(videoOut, MF_MT_FRAME_SIZE, width, height);
+        MFSetAttributeRatio(videoOut, MF_MT_FRAME_RATE, fps, 1);
+        MFSetAttributeRatio(videoOut, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        videoOut->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        hr = m_writer->AddStream(videoOut, &m_videoStream);
+        videoOut->Release();
+        if (FAILED(hr)) return false;
+
+        // Video input (RGB32)
+        IMFMediaType* videoIn = nullptr;
+        MFCreateMediaType(&videoIn);
+        videoIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        videoIn->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+        MFSetAttributeSize(videoIn, MF_MT_FRAME_SIZE, width, height);
+        MFSetAttributeRatio(videoIn, MF_MT_FRAME_RATE, fps, 1);
+        MFSetAttributeRatio(videoIn, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        hr = m_writer->SetInputMediaType(m_videoStream, videoIn, nullptr);
+        videoIn->Release();
+        if (FAILED(hr)) return false;
+
+        // Audio output (AAC)
+        IMFMediaType* audioOut = nullptr;
+        MFCreateMediaType(&audioOut);
+        audioOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        audioOut->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        audioOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        audioOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate);
+        audioOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels);
+        audioOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192000 / 8);
+        if (SUCCEEDED(m_writer->AddStream(audioOut, &m_audioStream))) {
+            IMFMediaType* audioIn = nullptr;
+            MFCreateMediaType(&audioIn);
+            audioIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            audioIn->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+            audioIn->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
+            audioIn->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate);
+            audioIn->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels);
+            audioIn->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * 4);
+            audioIn->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sampleRate * channels * 4);
+            if (FAILED(m_writer->SetInputMediaType(m_audioStream, audioIn, nullptr))) {
+                m_hasAudio = false;
+            } else {
+                m_hasAudio = true;
+            }
+            audioIn->Release();
+        }
+        audioOut->Release();
+
+        if (FAILED(m_writer->BeginWriting())) return false;
+        m_open = true;
+        return true;
+    }
+
+    void writeRgbFrameFlipped(const uint8_t* rgb) {
+        if (!m_open || !m_writer) return;
+
+        const DWORD rowBytes = static_cast<DWORD>(m_width) * 4;
+        const DWORD totalBytes = rowBytes * static_cast<DWORD>(m_height);
+
+        IMFMediaBuffer* buffer = nullptr;
+        if (FAILED(MFCreateMemoryBuffer(totalBytes, &buffer))) return;
+
+        BYTE* dst = nullptr;
+        if (SUCCEEDED(buffer->Lock(&dst, nullptr, nullptr))) {
+            // OpenGL reads bottom-up; write top-down BGRA/RGB32
+            for (int y = 0; y < m_height; ++y) {
+                const uint8_t* srcRow = rgb + static_cast<size_t>(m_height - 1 - y) * m_width * 3;
+                BYTE* dstRow = dst + static_cast<size_t>(y) * rowBytes;
+                for (int x = 0; x < m_width; ++x) {
+                    dstRow[x * 4 + 0] = srcRow[x * 3 + 2]; // B
+                    dstRow[x * 4 + 1] = srcRow[x * 3 + 1]; // G
+                    dstRow[x * 4 + 2] = srcRow[x * 3 + 0]; // R
+                    dstRow[x * 4 + 3] = 255;
+                }
+            }
+            buffer->Unlock();
+        }
+        buffer->SetCurrentLength(totalBytes);
+
+        IMFSample* sample = nullptr;
+        if (SUCCEEDED(MFCreateSample(&sample))) {
+            sample->AddBuffer(buffer);
+            sample->SetSampleTime(m_videoPts);
+            sample->SetSampleDuration(m_frameDuration);
+            m_writer->WriteSample(m_videoStream, sample);
+            sample->Release();
+        }
+        buffer->Release();
+        m_videoPts += m_frameDuration;
+    }
+
+    void writeAudioFloat(const float* samples, size_t count, int channels) {
+        if (!m_open || !m_hasAudio || !m_writer || count == 0) return;
+
+        const DWORD bytes = static_cast<DWORD>(count * sizeof(float));
+        IMFMediaBuffer* buffer = nullptr;
+        if (FAILED(MFCreateMemoryBuffer(bytes, &buffer))) return;
+
+        BYTE* dst = nullptr;
+        if (SUCCEEDED(buffer->Lock(&dst, nullptr, nullptr))) {
+            std::memcpy(dst, samples, bytes);
+            buffer->Unlock();
+        }
+        buffer->SetCurrentLength(bytes);
+
+        LONGLONG frames = static_cast<LONGLONG>(count / std::max(1, channels));
+        LONGLONG duration = (frames * 10'000'000LL) / std::max(1, m_sampleRate);
+
+        IMFSample* sample = nullptr;
+        if (SUCCEEDED(MFCreateSample(&sample))) {
+            sample->AddBuffer(buffer);
+            sample->SetSampleTime(m_audioPts);
+            sample->SetSampleDuration(duration);
+            m_writer->WriteSample(m_audioStream, sample);
+            sample->Release();
+        }
+        buffer->Release();
+        m_audioPts += duration;
+    }
+
+    bool close() {
+        bool ok = m_open;
+        if (m_writer) {
+            if (m_open) {
+                ok = SUCCEEDED(m_writer->Finalize());
+            }
+            m_writer->Release();
+            m_writer = nullptr;
+        }
+        m_open = false;
+        m_hasAudio = false;
+        m_videoPts = 0;
+        m_audioPts = 0;
+        if (m_mfStarted) {
+            MFShutdown();
+            m_mfStarted = false;
+        }
+        if (m_coInit) {
+            CoUninitialize();
+            m_coInit = false;
+        }
+        return ok;
+    }
+
+    ~MediaFoundationMp4Writer() { close(); }
+
+private:
+    IMFTransform* unused = nullptr;
+    IMFSinkWriter* m_writer = nullptr;
+    DWORD m_videoStream = 0;
+    DWORD m_audioStream = 1;
+    int m_width = 0, m_height = 0, m_fps = 60, m_sampleRate = 44100, m_channels = 2;
+    LONGLONG m_frameDuration = 0, m_videoPts = 0, m_audioPts = 0;
+    bool m_hasAudio = false, m_open = false, m_mfStarted = false, m_coInit = false;
+};
+#endif
+
+} // namespace
+
 class LevelRecorderManager {
 public:
     std::atomic<bool> m_isRecording{false};
     std::atomic<bool> m_isConverting{false};
-    std::filesystem::path m_currentVideoFile;
-    std::filesystem::path m_currentAudioFile;
     std::filesystem::path m_currentMp4File;
-
-    std::ofstream m_videoStream;
-    std::ofstream m_audioStream;
 
     float m_accumulator = 0.0f;
     float m_elapsedTime = 0.0f;
     int m_width = 0;
     int m_height = 0;
     int m_fps = 60;
-    std::vector<uint8_t> m_frameBuffer;
+    int m_sampleRate = 44100;
+    int m_channels = 2;
 
-    // Audio & video capture state
+    std::vector<uint8_t> m_readBuffer;
+
+    // Async writer queue to keep gameplay smooth
+    std::mutex m_queueMutex;
+    std::condition_variable m_queueCv;
+    std::deque<std::vector<uint8_t>> m_videoQueue;
+    std::deque<AudioChunk> m_audioQueue;
+    std::atomic<bool> m_writerStop{false};
+    std::thread m_writerThread;
+
+    // FMOD capture state
     FMOD::ChannelGroup* m_masterGroup = nullptr;
     FMOD::DSP* m_audioDsp = nullptr;
-    std::mutex m_audioMutex;
-    std::mutex m_videoMutex;
+    std::mutex m_fmodMutex;
     std::mutex m_lifecycleMutex;
-    int m_sampleRate = 44100;
 
     static LevelRecorderManager& get() {
         static LevelRecorderManager instance;
@@ -89,14 +311,13 @@ public:
     }
 
     static FMOD_RESULT F_CALLBACK audioCaptureCallback(
-        FMOD_DSP_STATE* dsp_state,
+        FMOD_DSP_STATE*,
         float* inbuffer,
         float* outbuffer,
         unsigned int length,
         int inchannels,
         int* outchannels
     ) {
-        (void)dsp_state;
         if (!inbuffer || !outbuffer || length == 0 || inchannels <= 0) {
             return FMOD_OK;
         }
@@ -108,12 +329,15 @@ public:
 
         auto& self = LevelRecorderManager::get();
         if (self.m_isRecording.load(std::memory_order_acquire)) {
-            std::lock_guard<std::mutex> lock(self.m_audioMutex);
-            if (self.m_isRecording.load(std::memory_order_relaxed) && self.m_audioStream.is_open()) {
-                self.m_audioStream.write(
-                    reinterpret_cast<const char*>(inbuffer),
-                    static_cast<std::streamsize>(length) * inchannels * static_cast<std::streamsize>(sizeof(float))
-                );
+            AudioChunk chunk;
+            chunk.channels = inchannels;
+            chunk.samples.resize(static_cast<size_t>(length) * inchannels);
+            std::memcpy(chunk.samples.data(), inbuffer, chunk.samples.size() * sizeof(float));
+
+            std::lock_guard<std::mutex> lock(self.m_queueMutex);
+            if (self.m_audioQueue.size() < 256) { // drop oldest only under extreme backlog
+                self.m_audioQueue.push_back(std::move(chunk));
+                self.m_queueCv.notify_one();
             }
         }
 
@@ -141,60 +365,92 @@ public:
         std::error_code ec;
         std::filesystem::create_directories(saveDir, ec);
 
-        std::string timestamp = getTimestamp();
         int levelId = level ? level->m_levelID : 0;
-
-        m_currentVideoFile = saveDir / fmt::format("level_{}_{}_video.raw", levelId, timestamp);
-        m_currentAudioFile = saveDir / fmt::format("level_{}_{}_audio.pcm", levelId, timestamp);
-        m_currentMp4File = saveDir / fmt::format("level_{}_{}.mp4", levelId, timestamp);
+        m_currentMp4File = saveDir / fmt::format("level_{}_{}.mp4", levelId, getTimestamp());
 
         auto* glView = CCEGLView::get();
-        if (!glView) {
-            log::warn("CCEGLView unavailable; skipping recording.");
-            return;
-        }
+        if (!glView) return;
 
         auto frameSize = glView->getFrameSize();
-        int width = static_cast<int>(frameSize.width);
-        int height = static_cast<int>(frameSize.height);
-        if (width <= 0 || height <= 0) {
-            log::warn("Invalid frame size ({}x{}); skipping recording.", width, height);
-            return;
-        }
+        int width = static_cast<int>(frameSize.width) & ~1;
+        int height = static_cast<int>(frameSize.height) & ~1;
+        if (width <= 0 || height <= 0) return;
 
-        // Ensure even dimensions for libx264 yuv420p compatibility
-        width &= ~1;
-        height &= ~1;
-
-        std::ofstream newVideo(m_currentVideoFile, std::ios::binary);
-        std::ofstream newAudio(m_currentAudioFile, std::ios::binary);
-        if (!newVideo.is_open() || !newAudio.is_open()) {
-            log::error("Failed to open recording streams!");
-            return;
-        }
-
-        int fps = static_cast<int>(mod->getSettingValue<int64_t>("record-fps"));
-        fps = std::clamp(fps, 15, 120);
+        int fps = std::clamp(static_cast<int>(mod->getSettingValue<int64_t>("record-fps")), 15, 60);
+        m_width = width;
+        m_height = height;
         m_fps = fps;
+        m_readBuffer.resize(static_cast<size_t>(width) * height * 3);
 
-        {
-            std::lock_guard<std::mutex> videoLock(m_videoMutex);
-            m_width = width;
-            m_height = height;
-            m_frameBuffer.resize(static_cast<size_t>(m_width) * static_cast<size_t>(m_height) * 3);
-            m_videoStream = std::move(newVideo);
-        }
-
-        {
-            std::lock_guard<std::mutex> audioLock(m_audioMutex);
-            m_audioStream = std::move(newAudio);
-        }
+        m_sampleRate = 44100;
+        m_channels = 2;
 
         auto* audioEngine = FMODAudioEngine::sharedEngine();
         auto* fmodSystem = audioEngine ? audioEngine->m_system : nullptr;
         if (fmodSystem) {
-            fmodSystem->getSoftwareFormat(&m_sampleRate, nullptr, nullptr);
+            int speakerModeChannels = 2;
+            fmodSystem->getSoftwareFormat(&m_sampleRate, nullptr, &speakerModeChannels);
+            m_channels = std::clamp(speakerModeChannels, 1, 2);
+        }
 
+        {
+            std::lock_guard<std::mutex> ql(m_queueMutex);
+            m_videoQueue.clear();
+            m_audioQueue.clear();
+        }
+        m_writerStop.store(false, std::memory_order_release);
+        m_isConverting.store(true, std::memory_order_release);
+
+        auto outPath = m_currentMp4File;
+        int w = m_width, h = m_height, sr = m_sampleRate, ch = m_channels;
+        m_writerThread = std::thread([this, outPath, w, h, fps, sr, ch]() {
+            bool ok = false;
+#ifdef _WIN32
+            MediaFoundationMp4Writer writer;
+            if (writer.open(outPath, w, h, fps, sr, ch)) {
+                while (true) {
+                    std::vector<uint8_t> frame;
+                    std::vector<AudioChunk> audios;
+                    {
+                        std::unique_lock<std::mutex> lk(m_queueMutex);
+                        m_queueCv.wait(lk, [this] {
+                            return m_writerStop.load(std::memory_order_acquire)
+                                || !m_videoQueue.empty()
+                                || !m_audioQueue.empty();
+                        });
+                        if (!m_videoQueue.empty()) {
+                            frame = std::move(m_videoQueue.front());
+                            m_videoQueue.pop_front();
+                        }
+                        while (!m_audioQueue.empty()) {
+                            audios.push_back(std::move(m_audioQueue.front()));
+                            m_audioQueue.pop_front();
+                        }
+                        if (m_writerStop.load(std::memory_order_acquire)
+                            && m_videoQueue.empty()
+                            && m_audioQueue.empty()) {
+                            break;
+                        }
+                    }
+                    if (!frame.empty()) {
+                        writer.writeRgbFrameFlipped(frame.data());
+                    }
+                    for (auto& a : audios) {
+                        writer.writeAudioFloat(a.samples.data(), a.samples.size(), a.channels);
+                    }
+                }
+                ok = writer.close();
+            }
+#else
+            (void)outPath; (void)w; (void)h; (void)fps; (void)sr; (void)ch;
+#endif
+            m_isConverting.store(false, std::memory_order_release);
+            if (ok) {
+                log::info("Saved MP4: {}", outPath.string());
+            }
+        });
+
+        if (fmodSystem) {
             FMOD_DSP_DESCRIPTION dspDesc{};
             std::strncpy(dspDesc.name, "LevelRecorderAudioCapture", sizeof(dspDesc.name) - 1);
             dspDesc.version = 0x00010000;
@@ -207,7 +463,7 @@ public:
             if (fmodSystem->createDSP(&dspDesc, &createdDsp) == FMOD_OK && createdDsp) {
                 if (fmodSystem->getMasterChannelGroup(&masterGroup) == FMOD_OK && masterGroup) {
                     if (masterGroup->addDSP(FMOD_CHANNELCONTROL_DSP_TAIL, createdDsp) == FMOD_OK) {
-                        std::lock_guard<std::mutex> audioLock(m_audioMutex);
+                        std::lock_guard<std::mutex> fl(m_fmodMutex);
                         m_masterGroup = masterGroup;
                         m_audioDsp = createdDsp;
                     } else {
@@ -222,38 +478,34 @@ public:
         m_accumulator = 0.0f;
         m_elapsedTime = 0.0f;
         m_isRecording.store(true, std::memory_order_release);
-        log::info("Started recording: {}", m_currentMp4File.string());
     }
 
     void captureFrame(float dt) {
-        if (!m_isRecording.load(std::memory_order_acquire)) {
-            return;
-        }
+        if (!m_isRecording.load(std::memory_order_acquire)) return;
 
         m_elapsedTime += dt;
-
         float targetDt = 1.0f / static_cast<float>(std::max(1, m_fps));
         m_accumulator += dt;
-        if (m_accumulator < targetDt) {
-            return;
-        }
+        if (m_accumulator < targetDt) return;
         m_accumulator -= targetDt;
 
-        std::lock_guard<std::mutex> videoLock(m_videoMutex);
-        if (!m_isRecording.load(std::memory_order_acquire) || !m_videoStream.is_open()) {
-            return;
-        }
-        if (m_width <= 0 || m_height <= 0 || m_frameBuffer.empty()) {
-            return;
+        // Avoid building up a huge backlog if the encoder thread is busy
+        {
+            std::lock_guard<std::mutex> lk(m_queueMutex);
+            if (m_videoQueue.size() > static_cast<size_t>(m_fps * 2)) {
+                return;
+            }
         }
 
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, m_width, m_height, GL_RGB, GL_UNSIGNED_BYTE, m_frameBuffer.data());
+        glReadPixels(0, 0, m_width, m_height, GL_RGB, GL_UNSIGNED_BYTE, m_readBuffer.data());
 
-        m_videoStream.write(
-            reinterpret_cast<const char*>(m_frameBuffer.data()),
-            static_cast<std::streamsize>(m_frameBuffer.size())
-        );
+        std::vector<uint8_t> copy = m_readBuffer;
+        {
+            std::lock_guard<std::mutex> lk(m_queueMutex);
+            m_videoQueue.push_back(std::move(copy));
+        }
+        m_queueCv.notify_one();
     }
 
     void stopRecording(bool showPopup = true) {
@@ -262,36 +514,13 @@ public:
     }
 
 private:
-    void showSavedPopup(bool mp4Ok, std::filesystem::path outputPath, std::filesystem::path folderPath) {
-        Loader::get()->queueInMainThread([mp4Ok, outputPath, folderPath]() {
-            std::string title = mp4Ok ? "Recording Saved (MP4)" : "Recording Saved (Raw)";
-            std::string body = mp4Ok
-                ? fmt::format("Saved to:\n<cg>{}</c>", outputPath.filename().string())
-                : "FFmpeg was not found in PATH or failed.\nRaw video/audio files were kept in the save folder.";
-
-            geode::createQuickPopup(
-                title.c_str(),
-                body,
-                "Close",
-                "Open Save Folder",
-                [folderPath](auto*, bool btn2) {
-                    if (btn2) {
-                        geode::utils::file::openFolder(folderPath);
-                    }
-                }
-            );
-        });
-    }
-
     void stopRecordingLocked(bool showPopup) {
-        if (!m_isRecording.exchange(false, std::memory_order_acq_rel)) {
-            return;
-        }
+        if (!m_isRecording.exchange(false, std::memory_order_acq_rel)) return;
 
         FMOD::ChannelGroup* masterGroup = nullptr;
         FMOD::DSP* audioDsp = nullptr;
         {
-            std::lock_guard<std::mutex> audioLock(m_audioMutex);
+            std::lock_guard<std::mutex> fl(m_fmodMutex);
             masterGroup = m_masterGroup;
             audioDsp = m_audioDsp;
             m_masterGroup = nullptr;
@@ -300,70 +529,33 @@ private:
 
         auto* audioEngine = FMODAudioEngine::sharedEngine();
         auto* fmodSystem = audioEngine ? audioEngine->m_system : nullptr;
-        if (fmodSystem && masterGroup && audioDsp) {
-            masterGroup->removeDSP(audioDsp);
-        }
-        if (fmodSystem && audioDsp) {
-            audioDsp->release();
-        }
+        if (fmodSystem && masterGroup && audioDsp) masterGroup->removeDSP(audioDsp);
+        if (fmodSystem && audioDsp) audioDsp->release();
 
-        int width = 0;
-        int height = 0;
-        int fps = m_fps;
-        int sampleRate = m_sampleRate > 0 ? m_sampleRate : 44100;
-
-        {
-            std::lock_guard<std::mutex> audioLock(m_audioMutex);
-            if (m_audioStream.is_open()) m_audioStream.close();
+        m_writerStop.store(true, std::memory_order_release);
+        m_queueCv.notify_all();
+        if (m_writerThread.joinable()) {
+            m_writerThread.join();
         }
 
-        {
-            std::lock_guard<std::mutex> videoLock(m_videoMutex);
-            if (m_videoStream.is_open()) m_videoStream.close();
-            width = m_width;
-            height = m_height;
-            m_frameBuffer.clear();
-            m_width = 0;
-            m_height = 0;
-        }
-
-        auto videoFile = m_currentVideoFile;
-        auto audioFile = m_currentAudioFile;
-        auto mp4File = m_currentMp4File;
+        auto outPath = m_currentMp4File;
         auto saveDir = getRecordingsDir();
-
-        log::info("Finished capturing. Converting to MP4: {}", mp4File.string());
-
-        if (!showPopup) return;
-
-        m_isConverting.store(true, std::memory_order_release);
-        std::thread([this, videoFile, audioFile, mp4File, saveDir, width, height, fps, sampleRate]() {
-            bool mp4Ok = false;
-
-            if (width > 0 && height > 0) {
-                std::string cmd = fmt::format(
-                    "ffmpeg -y -f rawvideo -pixel_format rgb24 -video_size {}x{} -framerate {} -i \"{}\" "
-                    "-f f32le -ar {} -ac 2 -i \"{}\" "
-                    "-vf \"vflip\" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \"{}\"",
-                    width, height, fps, videoFile.string(),
-                    sampleRate, audioFile.string(),
-                    mp4File.string()
+        if (showPopup) {
+            bool exists = std::filesystem::exists(outPath);
+            Loader::get()->queueInMainThread([exists, outPath, saveDir]() {
+                geode::createQuickPopup(
+                    exists ? "Recording Saved (MP4)" : "Recording Failed",
+                    exists
+                        ? fmt::format("Saved to:\n<cg>{}</c>", outPath.filename().string())
+                        : "Could not finalize MP4 automatically.",
+                    "Close",
+                    "Open Save Folder",
+                    [saveDir](auto*, bool btn2) {
+                        if (btn2) geode::utils::file::openFolder(saveDir);
+                    }
                 );
-
-                int result = std::system(cmd.c_str());
-                if (result == 0 && std::filesystem::exists(mp4File)) {
-                    mp4Ok = true;
-                    std::error_code ec;
-                    std::filesystem::remove(videoFile, ec);
-                    std::filesystem::remove(audioFile, ec);
-                } else {
-                    log::warn("FFmpeg failed (exit code {}). Keeping raw files.", result);
-                }
-            }
-
-            m_isConverting.store(false, std::memory_order_release);
-            showSavedPopup(mp4Ok, mp4File, saveDir);
-        }).detach();
+            });
+        }
     }
 };
 
@@ -371,16 +563,13 @@ class $modify(RecorderPlayLayer, PlayLayer) {
     struct Fields {
         CCNode* m_recBar = nullptr;
         CCLabelBMFont* m_timeLabel = nullptr;
+        int m_lastSecond = -1;
     };
 
     void setupRecordingBar() {
         auto* mod = Mod::get();
-        if (!mod || !mod->getSettingValue<bool>("show-recording-bar")) {
-            return;
-        }
-        if (!LevelRecorderManager::get().m_isRecording.load(std::memory_order_acquire)) {
-            return;
-        }
+        if (!mod || !mod->getSettingValue<bool>("show-recording-bar")) return;
+        if (!LevelRecorderManager::get().m_isRecording.load(std::memory_order_acquire)) return;
 
         auto winSize = CCDirector::sharedDirector()->getWinSize();
 
@@ -406,9 +595,7 @@ class $modify(RecorderPlayLayer, PlayLayer) {
         auto* stopSpr = ButtonSprite::create("Stop", "bigFont.fnt", "GJ_button_06.png", 0.65f);
         stopSpr->setScale(0.55f);
         auto* stopBtn = CCMenuItemSpriteExtra::create(
-            stopSpr,
-            this,
-            menu_selector(RecorderPlayLayer::onStopRecordingBtn)
+            stopSpr, this, menu_selector(RecorderPlayLayer::onStopRecordingBtn)
         );
 
         auto* menu = CCMenu::create();
@@ -419,33 +606,34 @@ class $modify(RecorderPlayLayer, PlayLayer) {
         this->addChild(bar);
         m_fields->m_recBar = bar;
         m_fields->m_timeLabel = timeLabel;
+        m_fields->m_lastSecond = 0;
     }
 
     void updateRecordingBar() {
         auto* mod = Mod::get();
-        bool shouldShow = mod && mod->getSettingValue<bool>("show-recording-bar")
-            && LevelRecorderManager::get().m_isRecording.load(std::memory_order_acquire);
+        bool recording = LevelRecorderManager::get().m_isRecording.load(std::memory_order_acquire);
+        bool shouldShow = mod && mod->getSettingValue<bool>("show-recording-bar") && recording;
 
-        if (m_fields->m_recBar) {
+        if (m_fields->m_recBar && m_fields->m_recBar->isVisible() != shouldShow) {
             m_fields->m_recBar->setVisible(shouldShow);
         }
         if (shouldShow && m_fields->m_timeLabel) {
-            auto text = fmt::format("REC {}", formatDuration(LevelRecorderManager::get().m_elapsedTime));
-            m_fields->m_timeLabel->setString(text.c_str());
+            int sec = static_cast<int>(LevelRecorderManager::get().m_elapsedTime);
+            if (sec != m_fields->m_lastSecond) {
+                m_fields->m_lastSecond = sec;
+                auto text = fmt::format("REC {}", formatDuration(LevelRecorderManager::get().m_elapsedTime));
+                m_fields->m_timeLabel->setString(text.c_str());
+            }
         }
     }
 
     void onStopRecordingBtn(CCObject*) {
         LevelRecorderManager::get().stopRecording(true);
-        if (m_fields->m_recBar) {
-            m_fields->m_recBar->setVisible(false);
-        }
+        if (m_fields->m_recBar) m_fields->m_recBar->setVisible(false);
     }
 
     bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) {
-            return false;
-        }
+        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
         LevelRecorderManager::get().startRecording(level);
         this->setupRecordingBar();
         return true;
@@ -467,15 +655,16 @@ class $modify(RecorderUILayer, UILayer) {
     void handleKeypress(cocos2d::enumKeyCodes key, bool down, double timestamp) {
         UILayer::handleKeypress(key, down, timestamp);
 
-        if (!down || !LevelRecorderManager::get().m_isRecording.load(std::memory_order_acquire)) {
-            return;
-        }
+        if (!down || !LevelRecorderManager::get().m_isRecording.load(std::memory_order_acquire)) return;
 
         auto* mod = Mod::get();
         if (!mod) return;
 
-        auto keyStr = mod->getSettingValue<std::string>("stop-keybind");
-        if (keyStr.empty()) keyStr = "S";
+        std::string keyStr = "S";
+        if (mod->hasSetting("stop-keybind")) {
+            auto val = mod->getSettingValue<std::string>("stop-keybind");
+            if (!val.empty()) keyStr = val;
+        }
 
         auto* dispatcher = CCDirector::sharedDirector()->getKeyboardDispatcher();
         if (!dispatcher) return;
