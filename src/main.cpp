@@ -16,6 +16,7 @@
 #include <cstring>
 #include <algorithm>
 #include <cstdlib>
+#include <cctype>
 
 using namespace geode::prelude;
 
@@ -24,6 +25,17 @@ static std::string formatDuration(float seconds) {
     int mins = total / 60;
     int secs = total % 60;
     return fmt::format("{:02}:{:02}", mins, secs);
+}
+
+static bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 class LevelRecorderManager {
@@ -452,8 +464,8 @@ class $modify(RecorderPlayLayer, PlayLayer) {
 };
 
 class $modify(RecorderUILayer, UILayer) {
-    void handleKeypress(cocos2d::enumKeyCodes key, bool down) {
-        UILayer::handleKeypress(key, down);
+    void handleKeypress(cocos2d::enumKeyCodes key, bool down, double timestamp) {
+        UILayer::handleKeypress(key, down, timestamp);
 
         if (!down || !LevelRecorderManager::get().m_isRecording.load(std::memory_order_acquire)) {
             return;
@@ -462,15 +474,70 @@ class $modify(RecorderUILayer, UILayer) {
         auto* mod = Mod::get();
         if (!mod) return;
 
-        // Geode keybind setting check (default "S")
         auto keyStr = mod->getSettingValue<std::string>("stop-keybind");
         if (keyStr.empty()) keyStr = "S";
 
         auto* dispatcher = CCDirector::sharedDirector()->getKeyboardDispatcher();
         if (!dispatcher) return;
         const char* pressedName = dispatcher->keyToString(key);
-        if (pressedName && utils::string::equalsIgnoreCase(pressedName, keyStr)) {
+        if (pressedName && equalsIgnoreCaseAscii(pressedName, keyStr)) {
             LevelRecorderManager::get().stopRecording(true);
         }
     }
 };
+```[cite: 17]
+
+### `mod.json`
+```json
+{
+	"geode": "5.11.2",
+	"gd": {
+		"win": "2.2081",
+		"android": "2.2081",
+		"mac": "2.2081",
+		"ios": "2.2081"
+	},
+	"id": "xpro2027.level-recorder",
+	"name": "Level Recorder",
+	"version": "v1.0.0",
+	"developer": "Xpro2027",
+	"icon": "icon.png",
+	"description": "Automatically records gameplay when you open a level and converts it to MP4 in the mod data folder when you exit.",
+	"settings": {
+		"enabled": {
+			"type": "bool",
+			"name": "Enable Level Recorder",
+			"description": "Turn automatic level recording on or off.",
+			"default": true
+		},
+		"record-fps": {
+			"type": "int",
+			"name": "Target FPS",
+			"description": "Frame rate for saved recordings.",
+			"default": 60,
+			"min": 15,
+			"max": 120
+		},
+		"show-recording-bar": {
+			"type": "bool",
+			"name": "Show Recording Bar",
+			"description": "Display a recording bar at the top of the screen with timer and Stop button.",
+			"default": true
+		},
+		"stop-keybind": {
+			"type": "keybind",
+			"name": "Stop Recording Keybind",
+			"description": "Press this key during gameplay to stop recording immediately.",
+			"default": "S"
+		}
+	}
+}
+```[cite: 14]
+
+---
+
+**Summary:** Provided the full `src/main.cpp` with the 3-argument `UILayer::handleKeypress` override and a self-contained ASCII case-insensitive helper, paired with the `mod.json` manifest[cite: 14, 17].
+
+**Special Tips:**
+* If Geode v5.11.2's manifest validator still flags `"type": "keybind"` in `mod.json`, switch `"stop-keybind"` to `"type": "string"` with `"default": "S"` so the C++ `getSettingValue<std::string>` call compiles and loads without schema changes[cite: 14, 17].
+* Keep `ffmpeg.exe` in your Windows `PATH` before testing a stop/quit so the background thread can mux the `.raw` and `.pcm` streams into `.mp4`[cite: 17].
