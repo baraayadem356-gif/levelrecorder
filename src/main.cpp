@@ -252,9 +252,21 @@ private:
 struct CachedSettings {
     bool enabled = true;
     bool showRecordingBar = true;
-    bool flipVertical = false; // Default false to fix inverted output; set true in mod settings if needed
+    bool flipVertical = false;
     int fps = 30;
     std::string stopKeybind = "S";
+
+    // Bar position offset (in Cocos2d units from top-center default)
+    float barOffsetX = 0.0f;
+    float barOffsetY = 0.0f;
+
+    // Optional chunk/region capture (in OpenGL pixel coordinates)
+    bool recordRegionEnabled = false;
+    int regionX = 0;
+    int regionY = 0;
+    int regionWidth = 1280;
+    int regionHeight = 720;
+
     std::chrono::steady_clock::time_point lastRefresh{};
 
     void refreshIfNeeded(bool force = false) {
@@ -276,6 +288,29 @@ struct CachedSettings {
             auto val = mod->getSettingValue<std::string>("stop-keybind");
             if (!val.empty()) stopKeybind = std::move(val);
         }
+
+        if (mod->hasSetting("bar-offset-x")) {
+            barOffsetX = static_cast<float>(mod->getSettingValue<double>("bar-offset-x"));
+        }
+        if (mod->hasSetting("bar-offset-y")) {
+            barOffsetY = static_cast<float>(mod->getSettingValue<double>("bar-offset-y"));
+        }
+
+        if (mod->hasSetting("record-region-enabled")) {
+            recordRegionEnabled = mod->getSettingValue<bool>("record-region-enabled");
+        }
+        if (mod->hasSetting("record-region-x")) {
+            regionX = std::max(0, static_cast<int>(mod->getSettingValue<int64_t>("record-region-x")));
+        }
+        if (mod->hasSetting("record-region-y")) {
+            regionY = std::max(0, static_cast<int>(mod->getSettingValue<int64_t>("record-region-y")));
+        }
+        if (mod->hasSetting("record-region-width")) {
+            regionWidth = std::max(2, static_cast<int>(mod->getSettingValue<int64_t>("record-region-width")));
+        }
+        if (mod->hasSetting("record-region-height")) {
+            regionHeight = std::max(2, static_cast<int>(mod->getSettingValue<int64_t>("record-region-height")));
+        }
     }
 };
 
@@ -289,6 +324,8 @@ public:
 
     float m_accumulator = 0.0f;
     float m_elapsedTime = 0.0f;
+    int m_captureX = 0;
+    int m_captureY = 0;
     int m_width = 0;
     int m_height = 0;
     int m_fps = 30;
@@ -403,10 +440,30 @@ public:
         if (!glView) return;
 
         auto frameSize = glView->getFrameSize();
-        int width = static_cast<int>(frameSize.width) & ~1;
-        int height = static_cast<int>(frameSize.height) & ~1;
-        if (width <= 0 || height <= 0) return;
+        int fullWidth = static_cast<int>(frameSize.width) & ~1;
+        int fullHeight = static_cast<int>(frameSize.height) & ~1;
+        if (fullWidth <= 0 || fullHeight <= 0) return;
 
+        int capX = 0;
+        int capY = 0;
+        int width = fullWidth;
+        int height = fullHeight;
+
+        if (m_settings.recordRegionEnabled) {
+            capX = std::clamp(m_settings.regionX, 0, std::max(0, fullWidth - 2));
+            capY = std::clamp(m_settings.regionY, 0, std::max(0, fullHeight - 2));
+            width = std::min(m_settings.regionWidth, fullWidth - capX) & ~1;
+            height = std::min(m_settings.regionHeight, fullHeight - capY) & ~1;
+            if (width <= 0 || height <= 0) {
+                capX = 0;
+                capY = 0;
+                width = fullWidth;
+                height = fullHeight;
+            }
+        }
+
+        m_captureX = capX;
+        m_captureY = capY;
         m_width = width;
         m_height = height;
         m_fps = m_settings.fps;
@@ -552,7 +609,7 @@ public:
         }
 
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, m_width, m_height, GL_RGB, GL_UNSIGNED_BYTE, buf.data());
+        glReadPixels(m_captureX, m_captureY, m_width, m_height, GL_RGB, GL_UNSIGNED_BYTE, buf.data());
 
         {
             std::lock_guard<std::mutex> lk(m_queueMutex);
@@ -630,7 +687,11 @@ class $modify(RecorderPlayLayer, PlayLayer) {
         auto* bar = CCNode::create();
         bar->setID("level-recorder-bar"_spr);
         bar->setContentSize({ 180.f, 28.f });
-        bar->setPosition({ winSize.width / 2.f, winSize.height - 20.f });
+        // Brought slightly down from -20.f to -42.f, plus user-configurable offset
+        bar->setPosition({
+            winSize.width / 2.f + mgr.m_settings.barOffsetX,
+            winSize.height - 42.f + mgr.m_settings.barOffsetY
+        });
         bar->setZOrder(999);
 
         auto* bg = CCScale9Sprite::create("square02b_001.png");
@@ -670,8 +731,17 @@ class $modify(RecorderPlayLayer, PlayLayer) {
         bool recording = mgr.m_isRecording.load(std::memory_order_acquire);
         bool shouldShow = mgr.m_settings.showRecordingBar && recording;
 
-        if (m_fields->m_recBar && m_fields->m_recBar->isVisible() != shouldShow) {
-            m_fields->m_recBar->setVisible(shouldShow);
+        if (m_fields->m_recBar) {
+            if (m_fields->m_recBar->isVisible() != shouldShow) {
+                m_fields->m_recBar->setVisible(shouldShow);
+            }
+            if (shouldShow) {
+                auto winSize = CCDirector::sharedDirector()->getWinSize();
+                m_fields->m_recBar->setPosition({
+                    winSize.width / 2.f + mgr.m_settings.barOffsetX,
+                    winSize.height - 42.f + mgr.m_settings.barOffsetY
+                });
+            }
         }
         if (shouldShow && m_fields->m_timeLabel) {
             int sec = static_cast<int>(mgr.m_elapsedTime);
